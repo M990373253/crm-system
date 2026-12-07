@@ -1,0 +1,576 @@
+import re
+import io
+import psycopg2
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+import plotly.express as px
+from datetime import datetime, date
+from psycopg2.extras import execute_values
+import warnings
+
+# 忽略 pandas 关于 SQLAlchemy 的冗余警告
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# --- 读取云端数据库连接串 ---
+try:
+    DB_URI = st.secrets["DB_URI"]
+except Exception:
+    st.error("⚠️ 未找到数据库配置！请确保你在 `.streamlit/secrets.toml` 文件中正确配置了 `DB_URI`。")
+    st.stop()
+
+def get_conn():
+    return psycopg2.connect(DB_URI)
+
+def init_db():
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                CREATE TABLE IF NOT EXISTS customers (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT, project TEXT, journal TEXT, amount REAL, profit REAL,
+                    progress TEXT, phone TEXT, region TEXT, address TEXT, deal_date TEXT,
+                    publish_time TEXT, channel TEXT, referrer TEXT, remark TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """)
+            conn.commit()
+    except Exception as e:
+        st.error(f"❌ 连接云端数据库失败！错误信息：{e}")
+        st.stop()
+
+# --- 辅助清洗函数 ---
+def clean_phone(v):
+    if pd.isna(v): return None
+    s = re.sub(r"\D", "", str(v))
+    if s.startswith("86") and len(s) == 13: s = s[2:]
+    return s
+
+def clean_text(v):
+    if pd.isna(v): return None
+    s = str(v).strip().replace("\u3000", " ")
+    return s or None
+
+def clean_money(v):
+    if pd.isna(v): return 0.0
+    s = re.sub(r"[^\d.]", "", str(v))
+    try: return float(s)
+    except: return 0.0
+
+def strip_emoji(text):
+    if not text: return text
+    return re.sub(r'^[🟢🟡🔴🔵🟣⚪]\s*', '', str(text))
+
+# --- 导入逻辑 ---
+FIELD_LABELS = {
+    "name": "姓名", "project": "项目", "journal": "期刊", "amount": "金额",
+    "profit": "利润", "progress": "进度", "phone": "电话", "region": "地区",
+    "address": "邮寄地址", "deal_date": "成交日期", "publish_time": "见刊时间",
+    "channel": "渠道", "referrer": "介绍人", "remark": "备注",
+}
+FIELD_ALIASES = {
+    "name": ["姓名", "客户姓名", "联系人"], "project": ["项目"],
+    "journal": ["期刊", "期刊名称"], "amount": ["金额", "总金额"],
+    "profit": ["利润"], "progress": ["进度", "当前进度"],
+    "phone": ["电话", "手机号", "联系电话"], "region": ["地区", "省份"],
+    "address": ["邮寄地址", "地址"], "deal_date": ["成交日期"],
+    "publish_time": ["见刊时间", "预计见刊"], "channel": ["渠道", "来源"],
+    "referrer": ["介绍人"], "remark": ["备注"],
+}
+
+def auto_map(columns):
+    mapping = {}
+    for field, aliases in FIELD_ALIASES.items():
+        for col in columns:
+            if str(col).strip() in aliases:
+                mapping[field] = col
+                break
+    return mapping
+
+def build_records(df, mapping):
+    records, errors = [], []
+    for idx, row in df.iterrows():
+        rec = []
+        for field in FIELD_LABELS:
+            col = mapping.get(field)
+            if col and col in df.columns:
+                if field in ["amount", "profit"]:
+                    rec.append(clean_money(row[col]))
+                elif field == "phone":
+                    rec.append(clean_phone(row[col]))
+                else:
+                    rec.append(clean_text(row[col]))
+            else:
+                rec.append(None)
+        if not rec[0] and not rec[2]:
+            continue
+        records.append(tuple(rec))
+    return records, errors
+
+def do_import(df, mapping):
+    records, errors = build_records(df, mapping)
+    stats = {"insert": 0, "skip": 0}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM customers")
+            count = cur.fetchone()[0]
+            
+            if count == 0:
+                if records:
+                    insert_query = """
+                        INSERT INTO customers(name, project, journal, amount, profit, 
+                        progress, phone, region, address, deal_date, publish_time, 
+                        channel, referrer, remark) VALUES %s
+                    """
+                    execute_values(cur, insert_query, records)
+                    stats["insert"] = len(records)
+            else:
+                cur.execute("SELECT name, journal, deal_date FROM customers")
+                existing = set(cur.fetchall())
+                to_insert = []
+                for r in records:
+                    key = (r[0], r[2], r[9])
+                    if key in existing:
+                        stats["skip"] += 1
+                    else:
+                        to_insert.append(r)
+                        existing.add(key) 
+                
+                if to_insert:
+                    insert_query = """
+                        INSERT INTO customers(name, project, journal, amount, profit, 
+                        progress, phone, region, address, deal_date, publish_time, 
+                        channel, referrer, remark) VALUES %s
+                    """
+                    execute_values(cur, insert_query, to_insert)
+                    stats["insert"] = len(to_insert)
+        conn.commit()
+    except Exception as e:
+        st.error(f"导入失败: {e}")
+    finally:
+        conn.close()
+    return stats
+
+# --- 页面初始化 ---
+init_db()
+st.set_page_config(page_title="客户订单管理系统", layout="wide")
+st.markdown("<style>#MainMenu {visibility: hidden;} header {visibility: hidden;} footer {visibility: hidden;}</style>", unsafe_allow_html=True)
+st.title("客户/订单管理系统")
+
+STATUS_EMOJI = {
+    "已出刊": "🟢", "等出刊": "🟡", "已退款": "🔴", "已付全款": "🔵", "已付定金": "🟣"
+}
+
+tab_stats, tab_customers, tab_import, tab_manage, tab_help = st.tabs(["📊 数据统计", "📋 数据管理", "导入数据", "批量删除/清空", "使用说明"])
+
+# ==================== 统计看板 ====================
+with tab_stats:
+    conn = get_conn()
+    df_all = pd.read_sql_query("SELECT * FROM customers", conn)
+    conn.close()
+
+    if df_all.empty:
+        st.info("暂无数据可供统计。")
+    else:
+        df_valid = df_all[~df_all['progress'].fillna('').str.contains('退款')].copy()
+        df_valid['date_parsed'] = pd.to_datetime(df_valid['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
+        df_valid['year_month'] = df_valid['date_parsed'].apply(lambda x: f"{x.year}.{x.month}" if pd.notna(x) else None)
+        available_months = sorted(df_valid['year_month'].dropna().unique().tolist(), key=lambda x: (int(x.split('.')[0]), int(x.split('.')[1])))
+
+        st.markdown("### 🗓️ 时间范围筛选")
+        if not available_months:
+            st.warning("暂无有效的成交日期数据用于按月统计，以下展示全部有效数据。")
+            df_filtered = df_valid
+        else:
+            if len(available_months) == 1:
+                st.info(f"目前数据仅包含：{available_months[0]}")
+                df_filtered = df_valid
+            else:
+                selected_months = st.select_slider(
+                    "请拖动选择要统计的月份区间",
+                    options=available_months,
+                    value=(available_months[0], available_months[-1])
+                )
+                if isinstance(selected_months, str):
+                    selected_months = (selected_months, selected_months)
+                start_m, end_m = selected_months
+                idx_start = available_months.index(start_m)
+                idx_end = available_months.index(end_m)
+                valid_months = available_months[idx_start:idx_end+1]
+                df_filtered = df_valid[df_valid['year_month'].isin(valid_months)]
+
+        st.divider()
+
+        col1, col2, col3, col4 = st.columns(4)
+        total_amount = df_filtered['amount'].sum()
+        total_profit = df_filtered['profit'].sum()
+        refund_amount = df_all[df_all['progress'].fillna('').str.contains('退款')]['amount'].sum()
+
+        col1.metric("有效总成交额 (当前筛选)", f"¥ {total_amount:,.2f}")
+        col2.metric("有效总利润 (当前筛选)", f"¥ {total_profit:,.2f}")
+        col3.metric("已退款总额 (全量)", f"¥ {refund_amount:,.2f}")
+        col4.metric("总客户单数 (全量)", f"{len(df_all)} 单")
+
+        st.divider()
+
+        st.subheader("📅 月度业绩趋势")
+        df_monthly = df_filtered.dropna(subset=['year_month']).groupby('year_month')[['amount', 'profit']].sum().reset_index()
+        
+        if not df_monthly.empty:
+            df_monthly['sort_key'] = df_monthly['year_month'].apply(lambda x: (int(x.split('.')[0]), int(x.split('.')[1])))
+            df_monthly = df_monthly.sort_values('sort_key').drop(columns=['sort_key'])
+            df_monthly.rename(columns={'amount': '成交金额', 'profit': '利润', 'year_month': '月份'}, inplace=True)
+            
+            fig_month = px.bar(df_monthly, x='月份', y=['成交金额', '利润'], 
+                               barmode='group', title="月度成交额与利润趋势",
+                               color_discrete_sequence=['#1f77b4', '#ff7f0e'])
+            fig_month.update_xaxes(type='category')
+            fig_month.update_layout(yaxis_title="金额 (元)", legend_title_text="")
+            
+            st.plotly_chart(fig_month, width="stretch")
+        else:
+            st.info("当前筛选范围内没有数据。")
+
+        st.divider()
+
+        st.subheader("🏆 多维度业绩排行 (前 10 名)")
+        dim_choice = st.selectbox("选择统计维度", ["渠道", "介绍人", "姓名"])
+        col_name = "channel" if dim_choice == "渠道" else ("referrer" if dim_choice == "介绍人" else "name")
+            
+        df_dim = df_filtered.dropna(subset=[col_name]).groupby(col_name)[['amount', 'profit']].sum().reset_index()
+        df_dim = df_dim.sort_values(by='amount', ascending=False).head(10)
+        
+        if not df_dim.empty:
+            df_dim_display = df_dim.copy()
+            df_dim_display.rename(columns={col_name: dim_choice, 'amount': '成交金额', 'profit': '利润'}, inplace=True)
+            
+            fig_dim = px.bar(df_dim_display, x=dim_choice, y=['成交金额', '利润'], 
+                             barmode='group', title=f"按【{dim_choice}】的业绩排行 (Top 10)",
+                             color_discrete_sequence=['#1f77b4', '#ff7f0e'])
+            fig_dim.update_xaxes(type='category')
+            fig_dim.update_layout(yaxis_title="金额 (元)", legend_title_text="")
+            
+            st.plotly_chart(fig_dim, width="stretch")
+
+            st.markdown(f"**📋 【{dim_choice}】排行榜详细数据**")
+            st.dataframe(df_dim_display, width="stretch", hide_index=True)
+        else:
+            st.info(f"当前筛选范围内暂无【{dim_choice}】相关数据。")
+
+
+# ==================== 数据管理 ====================
+with tab_customers:
+    with st.expander("➕ 手动添加单条客户记录", expanded=False):
+        with st.form("add_customer_form"):
+            st.markdown("带 * 为必填项（姓名和期刊至少填一项）")
+            col1, col2, col3 = st.columns(3)
+            f_name = col1.text_input("姓名 *")
+            
+            # 项目改为固定下拉框
+            project_options = ["发表", "写发", "专利", "软著", "著作", "其他"]
+            f_project = col2.selectbox("项目", project_options)
+            
+            f_journal = col3.text_input("期刊 *")
+            
+            col4, col5, col6 = st.columns(3)
+            f_amount = col4.number_input("金额 (元)", min_value=0.0, step=100.0, format="%.2f")
+            f_profit = col5.number_input("利润 (元)", min_value=0.0, step=50.0, format="%.2f")
+            f_progress = col6.selectbox("进度", ["已出刊", "等出刊", "已付全款", "已付定金", "已退款", "其他"])
+            
+            col7, col8, col9 = st.columns(3)
+            f_phone = col7.text_input("电话")
+            f_region = col8.text_input("地区")
+            f_address = col9.text_input("邮寄地址")
+            
+            col10, col11, col12 = st.columns(3)
+            
+            # 成交日期使用日历选择器，默认今天
+            f_deal_date_obj = col10.date_input("成交日期", value=date.today())
+            
+            # 见刊时间：年和月两个下拉框，可以为空
+            with col11:
+                cy = date.today().year
+                years = ["未选择"] + [f"{cy + i}年" for i in range(3)]
+                months = ["未选择"] + [f"{i}月" for i in range(1, 13)]
+                
+                yy_col, mm_col = st.columns(2)
+                # 左侧显示“见刊时间”，右侧用一个空格" "作为标签占位，实现完美对齐
+                sel_yy = yy_col.selectbox("见刊时间", years, key="pub_yy")
+                sel_mm = mm_col.selectbox(" ", months, key="pub_mm")
+                
+                f_publish_time_str = ""
+                if sel_yy != "未选择" and sel_mm != "未选择":
+                    year_str = sel_yy.replace("年", "")
+                    m_str = sel_mm.replace("月", "")
+                    f_publish_time_str = f"{year_str}.{int(m_str):02d}"
+            
+            f_channel = col12.text_input("渠道")
+            
+            col13, col14 = st.columns(2)
+            f_referrer = col13.text_input("介绍人")
+            f_remark = col14.text_input("备注")
+            
+            if st.form_submit_button("保存并添加", type="primary"):
+                if not f_name and not f_journal:
+                    st.error("姓名和期刊不能同时为空！")
+                else:
+                    # 将日期对象转换为 YYYY.MM.DD 字符串
+                    deal_date_str = f_deal_date_obj.strftime('%Y.%m.%d') if f_deal_date_obj else None
+                    
+                    conn = get_conn()
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute("""
+                                INSERT INTO customers(name, project, journal, amount, profit, 
+                                progress, phone, region, address, deal_date, publish_time, 
+                                channel, referrer, remark) 
+                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            """, (
+                                clean_text(f_name), clean_text(f_project), clean_text(f_journal),
+                                f_amount, f_profit, clean_text(f_progress),
+                                clean_phone(f_phone), clean_text(f_region), clean_text(f_address),
+                                deal_date_str, f_publish_time_str if f_publish_time_str else None, clean_text(f_channel),
+                                clean_text(f_referrer), clean_text(f_remark)
+                            ))
+                        conn.commit()
+                        st.success(f"成功添加客户：{f_name if f_name else f_journal}")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"添加失败: {e}")
+                    finally:
+                        conn.close()
+
+    conn = get_conn()
+    df_cust = pd.read_sql_query("""
+        SELECT id, name, project, journal, amount, profit, progress, phone, 
+               region, address, deal_date, publish_time, channel, referrer, remark
+        FROM customers 
+        ORDER BY deal_date ASC, id ASC
+    """, conn)
+    conn.close()
+
+    if df_cust.empty:
+        st.info("云端暂无数据，请在上方手动添加或去导入数据。")
+    else:
+        col_search, col_filter = st.columns([2, 1])
+        with col_search:
+            q = st.text_input("🔍 搜索（姓名 / 期刊 / 电话 / 介绍人）")
+        with col_filter:
+            progress_list = df_cust["progress"].dropna().unique().tolist()
+            selected_progress = st.multiselect("按进度筛选", progress_list)
+
+        view = df_cust.copy()
+        if q:
+            mask = view[["name", "journal", "phone", "referrer"]].fillna("").astype(str).apply(
+                lambda col: col.str.contains(q, case=False, na=False)
+            ).any(axis=1)
+            view = view[mask]
+        if selected_progress:
+            view = view[view["progress"].isin(selected_progress)]
+
+        view_display = view.copy()
+        view_display["progress"] = view_display["progress"].apply(
+            lambda x: f"{STATUS_EMOJI.get(x, '⚪')} {x}" if pd.notna(x) else x
+        )
+
+        st.caption(f"当前显示 {len(view_display)} 条记录，双击表格可直接修改内容，修改后请记得保存。")
+        
+        column_config = {
+            "id": st.column_config.NumberColumn("ID", width="small"),
+            "name": "姓名", "project": "项目", "journal": "期刊",
+            "amount": st.column_config.NumberColumn("金额 (元)", format="%d"),
+            "profit": st.column_config.NumberColumn("利润 (元)", format="%d"),
+            "progress": "进度",
+            "phone": "电话", "region": "地区",
+            "address": st.column_config.TextColumn("邮寄地址 (下方查看)", width="small"),
+            "deal_date": "成交日期", "publish_time": "见刊时间",
+            "channel": "渠道", "referrer": "介绍人",
+            "remark": st.column_config.TextColumn("备注", width="small")
+        }
+
+        edited = st.data_editor(
+            view_display, width="stretch", hide_index=True,
+            num_rows="fixed", disabled=["id"], column_config=column_config, key="customer_editor"
+        )
+
+        if st.button("保存表格修改"):
+            conn = get_conn()
+            try:
+                with conn.cursor() as cur:
+                    for _, r in edited.iterrows():
+                        if pd.isna(r["id"]): continue
+                        raw_progress = strip_emoji(r["progress"])
+                        cur.execute("""
+                            UPDATE customers
+                            SET name=%s, project=%s, journal=%s, amount=%s, profit=%s, 
+                                progress=%s, phone=%s, region=%s, address=%s, deal_date=%s, publish_time=%s, 
+                                channel=%s, referrer=%s, remark=%s WHERE id=%s
+                        """, (
+                            clean_text(r["name"]), clean_text(r["project"]), clean_text(r["journal"]),
+                            clean_money(r["amount"]), clean_money(r["profit"]), clean_text(raw_progress),
+                            clean_phone(r["phone"]), clean_text(r["region"]), clean_text(r["address"]),
+                            clean_text(r["deal_date"]), clean_text(r["publish_time"]), clean_text(r["channel"]), 
+                            clean_text(r["referrer"]), clean_text(r["remark"]), int(r["id"])
+                        ))
+                conn.commit()
+                st.success("修改已保存")
+                st.rerun()
+            except Exception as e:
+                st.error(f"保存失败: {e}")
+            finally:
+                conn.close()
+
+        components.html(
+            """
+            <script>
+            function scrollToBottom() {
+                var main = window.parent.document.querySelector('section.main');
+                if (main) {
+                    main.scrollTo(0, main.scrollHeight);
+                }
+            }
+            setTimeout(scrollToBottom, 800);
+            </script>
+            """,
+            height=0,
+        )
+
+        st.divider()
+        col_op1, col_op2 = st.columns([1, 1])
+        
+        with col_op1:
+            st.subheader("📋 快捷查看与复制")
+            customer_options = {f"ID {row['id']} - {row['name']} - {row['journal']}": row for _, row in view.iterrows()}
+            if customer_options:
+                selected_cust_key = st.selectbox("选择要查看的客户：", list(customer_options.keys()))
+                selected_row = customer_options[selected_cust_key]
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.markdown("**📞 联系电话**")
+                    st.code(selected_row['phone'] if pd.notna(selected_row['phone']) else "无电话", language="text")
+                with c2:
+                    st.markdown("**🏠 完整邮寄地址**")
+                    st.code(selected_row['address'] if pd.notna(selected_row['address']) else "无地址", language="text")
+
+        with col_op2:
+            st.subheader("⚡ 快捷修改状态")
+            if customer_options:
+                st.info(f"当前选中客户：{selected_cust_key}")
+                new_status = st.selectbox("将进度修改为：", ["已出刊", "等出刊", "已付全款", "已付定金", "已退款"])
+                if st.button("确认修改", type="primary"):
+                    conn = get_conn()
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute("UPDATE customers SET progress=%s WHERE id=%s", (new_status, int(selected_row['id'])))
+                        conn.commit()
+                        st.success("进度修改成功！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"修改失败: {e}")
+                    finally:
+                        conn.close()
+
+        st.divider()
+        st.subheader("📥 导出数据")
+        st.markdown("将当前表格中**显示和筛选后的数据**（包含 ID）导出为 Excel 文件。")
+        
+        buffer = io.BytesIO()
+        export_df = view.copy()
+        with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+            export_df.to_excel(writer, index=False, sheet_name='客户数据')
+        
+        st.download_button(
+            label="导出为 Excel 表格",
+            data=buffer.getvalue(),
+            file_name=f"客户数据_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch"
+        )
+
+# ==================== 导入数据 ====================
+with tab_import:
+    st.subheader("1. 上传 Excel")
+    st.info("💡 系统防重复机制：如果【姓名+期刊+成交日期】完全一样，自动跳过。*(注：首次空表导入不做任何查重，全量极速写入)*")
+    uploaded = st.file_uploader("点击浏览或拖拽文件到这里 (支持 .xlsx / .xls)", type=["xlsx", "xls"])
+
+    if uploaded:
+        try:
+            df = pd.read_excel(uploaded, dtype=str, header=1)
+            df = df.dropna(how='all')
+        except Exception as e:
+            st.error(f"读取失败：{e}")
+            st.stop()
+
+        st.caption(f"识别到 {len(df)} 行有效数据")
+        auto = auto_map(df.columns)
+        options = ["不导入"] + list(df.columns)
+        mapping = {}
+
+        st.subheader("2. 字段映射 (请核对)")
+        cols = st.columns(3)
+        for i, (field, label) in enumerate(FIELD_LABELS.items()):
+            default = auto.get(field, "不导入")
+            idx = options.index(default) if default in options else 0
+            with cols[i % 3]:
+                selected = st.selectbox(label, options, index=idx, key=f"map_{field}")
+                mapping[field] = None if selected == "不导入" else selected
+
+        if st.button("确认导入", type="primary"):
+            with st.spinner("正在极速写入云端，请稍候..."):
+                result = do_import(df, mapping)
+            if result["insert"] > 0 or result["skip"] > 0:
+                st.success(f"导入结束！新增 {result['insert']} 条，跳过重复 {result['skip']} 条。")
+            else:
+                st.warning("没有可导入的数据。")
+
+# ==================== 批量删除/清空 ====================
+with tab_manage:
+    st.subheader("⚠️ 危险操作区（清理数据）")
+    st.markdown("### 1. 批量删除特定记录")
+    st.info("输入要删除的 ID（多个 ID 用英文逗号隔开，例如：1, 2, 5）")
+    ids_input = st.text_input("输入要删除的客户 ID：")
+    if st.button("批量删除选中 ID"):
+        if ids_input:
+            try:
+                ids_to_delete = [int(x.strip()) for x in ids_input.split(",") if x.strip().isdigit()]
+                if ids_to_delete:
+                    conn = get_conn()
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM customers WHERE id = ANY(%s)", (ids_to_delete,))
+                    conn.commit()
+                    conn.close()
+                    st.success(f"成功删除了 {len(ids_to_delete)} 条记录！")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"删除失败: {e}")
+
+    st.divider()
+    st.markdown("### 2. 一键清空所有数据")
+    st.error("⚠️ 极其危险：点击下方按钮会立刻清空云端所有客户数据！")
+    confirm = st.checkbox("我确定要清空所有数据。")
+    if st.button("💥 彻底清空云端所有数据", disabled=not confirm):
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("TRUNCATE TABLE customers RESTART IDENTITY;")
+            conn.commit()
+            st.success("云端数据已全部清空！")
+            st.rerun()
+        except Exception as e:
+            st.error(f"清空失败: {e}")
+        finally:
+            conn.close()
+
+# ==================== 使用说明 ====================
+with tab_help:
+    st.markdown("""
+    ### 使用说明
+    1. **数据统计**：新增了时间区间滑动条，自由框选统计范围。排行榜自动截取 Top 10。
+    2. **自动定位最新**：数据表格默认按成交日期**升序**排列，打开页面自动滚动到底部查看最新数据。
+    3. **状态高亮**：进度列自带 Emoji 指示灯，一眼识别。
+    4. **快捷修改**：表格下方提供快捷修改状态按钮和复制详情面板。
+    5. **导出数据**：一键将当前筛选结果（含 ID）导出为 Excel。
+    6. **免查重导入**：云端为空时首次导入免查重，全速写入。
+    """)
