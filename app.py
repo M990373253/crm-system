@@ -3,13 +3,12 @@ import io
 import psycopg2
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 import plotly.express as px
 from datetime import datetime, date
 from psycopg2.extras import execute_values
 import warnings
+import time
 
-# 忽略 pandas 关于 SQLAlchemy 的冗余警告
 warnings.filterwarnings("ignore", category=UserWarning)
 
 # --- 读取云端数据库连接串 ---
@@ -62,17 +61,14 @@ def strip_emoji(text):
     if not text: return text
     return re.sub(r'^[🟢🔴🔵⚪]\s*', '', str(text))
 
-# --- 新的状态颜色映射逻辑 ---
 def get_status_emoji(status):
     if not status or pd.isna(status):
         return "⚪"
     s = str(status)
     if "退" in s:
         return "🔴"
-    # 将所有代表“已完成”的字眼归为蓝色
     if any(kw in s for kw in ["出刊", "结束", "完成", "邮寄", "下证", "授权", "交付"]):
         return "🔵"
-    # 默认（包括等出刊）统一用绿色
     return "🟢"
 
 # --- 导入逻辑 ---
@@ -190,7 +186,7 @@ with tab_stats:
 
         st.markdown("### 🗓️ 时间范围筛选")
         if not available_months:
-            st.warning("暂无有效的成交日期数据用于按月统计，以下展示全部有效数据。")
+            st.warning("暂无有效的成交日期数据，以下展示全部有效数据。")
             df_filtered = df_valid
         else:
             if len(available_months) == 1:
@@ -350,19 +346,12 @@ with tab_customers:
     if df_cust.empty:
         st.info("云端暂无数据，请在上方手动添加或去导入数据。")
     else:
-        # 核心修复：真实日期排序
-        df_cust['date_parsed'] = pd.to_datetime(df_cust['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
-        df_cust['sort_date'] = df_cust['date_parsed'].fillna(pd.Timestamp('2099-12-31'))
-        
-        # 先做一次默认排序，确保无论用户选什么，基础数据是按时间来的
-        df_cust = df_cust.sort_values(by=['sort_date', 'id'], ascending=[True, True])
-        df_cust = df_cust.drop(columns=['date_parsed', 'sort_date', 'created_at'])
-        
         fixed_cols = ['name', 'project', 'journal', 'amount', 'profit', 'progress', 'phone', 
                       'region', 'address', 'deal_date', 'publish_time', 'channel', 'referrer', 'remark', 'id']
+        
+        df_cust = df_cust.drop(columns=['created_at'])
         df_cust = df_cust[fixed_cols]
 
-        # 搜索和筛选
         col_search, col_filter, col_sort = st.columns([2, 1, 1])
         with col_search:
             q = st.text_input("🔍 搜索（姓名 / 期刊 / 电话 / 介绍人）")
@@ -370,7 +359,6 @@ with tab_customers:
             progress_list = df_cust["progress"].dropna().unique().tolist()
             selected_progress = st.multiselect("按进度筛选", progress_list, placeholder="请选择...")
         with col_sort:
-            # 增加一个明确的排序选择器，替代表头排序
             sort_choice = st.selectbox("表格排序方式", [
                 "按日期升序 (最新在底部)", 
                 "按日期降序 (最新在顶部)",
@@ -387,18 +375,23 @@ with tab_customers:
         if selected_progress:
             view = view[view["progress"].isin(selected_progress)]
 
-        # 根据用户的排序选项，再次强制重新排列
+        # ================= 核心修复：彻底解决日期排序错乱 =================
+        # 无论文本怎么乱，先强制转换为真实的日期格式（例如把 2020.8.4 变成真实时间）
+        view['temp_date'] = pd.to_datetime(view['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
+        
         if sort_choice == "按日期升序 (最新在底部)":
-            view = view.sort_values(by=['deal_date', 'id'], ascending=[True, True])
+            view = view.sort_values(by=['temp_date', 'id'], ascending=[True, True], na_position='last')
         elif sort_choice == "按日期降序 (最新在顶部)":
-            view = view.sort_values(by=['deal_date', 'id'], ascending=[False, False])
+            view = view.sort_values(by=['temp_date', 'id'], ascending=[False, False], na_position='last')
         elif sort_choice == "按系统ID升序":
             view = view.sort_values(by=['id'], ascending=[True])
         elif sort_choice == "按系统ID降序":
             view = view.sort_values(by=['id'], ascending=[False])
+            
+        view = view.drop(columns=['temp_date'])
+        # ================================================================
 
         view_display = view.copy()
-        # 使用新的状态颜色映射逻辑
         view_display["progress"] = view_display["progress"].apply(
             lambda x: f"{get_status_emoji(x)} {x}" if pd.notna(x) else x
         )
@@ -453,22 +446,29 @@ with tab_customers:
             finally:
                 conn.close()
 
-        # 只有在默认（最新在底部）时，才自动滚动到底部
+        # 修复后的自动滚动到底部脚本（直接注入到主页，防止 iframe 拦截）
         if sort_choice == "按日期升序 (最新在底部)":
-            components.html(
+            st.markdown(
                 """
                 <script>
                 function scrollToBottom() {
-                    var appView = window.parent.document.querySelector('[data-testid="stAppViewContainer"]');
-                    if (appView) {
-                        appView.scrollTo({ top: appView.scrollHeight, behavior: 'smooth' });
-                    }
+                    // 尝试滚动 Streamlit 的不同版本容器
+                    var elements = [
+                        window.parent.document.querySelector('section.main'),
+                        window.parent.document.querySelector('[data-testid="stAppViewContainer"]'),
+                        window.parent.document.querySelector('.stMain')
+                    ];
+                    elements.forEach(function(el) {
+                        if (el) el.scrollTo(0, el.scrollHeight);
+                    });
                 }
+                // 延迟重试 3 次，确保页面完全加载后再滚动
                 setTimeout(scrollToBottom, 500);
-                setTimeout(scrollToBottom, 1500); 
+                setTimeout(scrollToBottom, 1500);
+                setTimeout(scrollToBottom, 2500);
                 </script>
                 """,
-                height=0,
+                unsafe_allow_html=True
             )
 
         st.divider()
@@ -601,9 +601,7 @@ with tab_manage:
 with tab_help:
     st.markdown("""
     ### 使用说明
-    1. **自定义排序**：由于 Streamlit 限制无法直接隐藏表头排序图标，我们在表格上方增加了一个明确的“表格排序方式”下拉框。点击表头只会临时改变视图，刷新后会恢复你的选择。
-    2. **状态高亮重构**：已出刊/结束/完成/邮寄/下证/授权/交付等统一显示为蓝色🔵；已退款显示为红色🔴；等出刊及其他状态显示为绿色🟢。
-    3. **自动定位最新**：选择“最新在底部”时，表格会自动滚动到底部。
-    4. **快捷修改**：表格下方提供快捷修改状态按钮和复制详情面板。
-    5. **导出数据**：一键将当前筛选结果（含 ID）导出为 Excel。
+    1. **彻底修复排序**：底层已经强制将文本转换为真实日期，绝不会再出现 1.10 排在 1.2 前面的问题。
+    2. **状态高亮**：包含“出刊/结束/完成/邮寄/下证/授权/交付”统一显示为蓝色🔵；退款为红色🔴；其他为绿色🟢。
+    3. **自动定位最新**：使用下拉框选择“按日期升序”时，页面会分三次强力尝试滚动到底部。
     """)
