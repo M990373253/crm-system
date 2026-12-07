@@ -7,7 +7,6 @@ import plotly.express as px
 from datetime import datetime, date
 from psycopg2.extras import execute_values
 import warnings
-import time
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -360,8 +359,8 @@ with tab_customers:
             selected_progress = st.multiselect("按进度筛选", progress_list, placeholder="请选择...")
         with col_sort:
             sort_choice = st.selectbox("表格排序方式", [
-                "按日期升序 (最新在底部)", 
-                "按日期降序 (最新在顶部)",
+                "按日期降序 (最新在顶部)", 
+                "按日期升序 (最新在底部)",
                 "按系统ID升序",
                 "按系统ID降序"
             ])
@@ -375,8 +374,7 @@ with tab_customers:
         if selected_progress:
             view = view[view["progress"].isin(selected_progress)]
 
-        # ================= 核心修复：彻底解决日期排序错乱 =================
-        # 无论文本怎么乱，先强制转换为真实的日期格式（例如把 2020.8.4 变成真实时间）
+        # 彻底解决日期排序错乱：强制转时间格式
         view['temp_date'] = pd.to_datetime(view['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
         
         if sort_choice == "按日期升序 (最新在底部)":
@@ -389,7 +387,6 @@ with tab_customers:
             view = view.sort_values(by=['id'], ascending=[False])
             
         view = view.drop(columns=['temp_date'])
-        # ================================================================
 
         view_display = view.copy()
         view_display["progress"] = view_display["progress"].apply(
@@ -445,31 +442,6 @@ with tab_customers:
                 st.error(f"保存失败: {e}")
             finally:
                 conn.close()
-
-        # 修复后的自动滚动到底部脚本（直接注入到主页，防止 iframe 拦截）
-        if sort_choice == "按日期升序 (最新在底部)":
-            st.markdown(
-                """
-                <script>
-                function scrollToBottom() {
-                    // 尝试滚动 Streamlit 的不同版本容器
-                    var elements = [
-                        window.parent.document.querySelector('section.main'),
-                        window.parent.document.querySelector('[data-testid="stAppViewContainer"]'),
-                        window.parent.document.querySelector('.stMain')
-                    ];
-                    elements.forEach(function(el) {
-                        if (el) el.scrollTo(0, el.scrollHeight);
-                    });
-                }
-                // 延迟重试 3 次，确保页面完全加载后再滚动
-                setTimeout(scrollToBottom, 500);
-                setTimeout(scrollToBottom, 1500);
-                setTimeout(scrollToBottom, 2500);
-                </script>
-                """,
-                unsafe_allow_html=True
-            )
 
         st.divider()
         col_op1, col_op2 = st.columns([1, 1])
@@ -601,7 +573,7 @@ with tab_manage:
 with tab_help:
     st.markdown("""
     ### 使用说明
-    1. **彻底修复排序**：底层已经强制将文本转换为真实日期，绝不会再出现 1.10 排在 1.2 前面的问题。
+    1. **数据管理**：可通过上方的“表格排序方式”下拉框，自由控制最新订单显示在顶部还是底部。
     2. **状态高亮**：包含“出刊/结束/完成/邮寄/下证/授权/交付”统一显示为蓝色🔵；退款为红色🔴；其他为绿色🟢。
-    3. **自动定位最新**：使用下拉框选择“按日期升序”时，页面会分三次强力尝试滚动到底部。
+    3. **导出数据**：一键将当前筛选结果（含 ID）导出为 Excel。
     """)
