@@ -60,7 +60,20 @@ def clean_money(v):
 
 def strip_emoji(text):
     if not text: return text
-    return re.sub(r'^[🟢🟡🔴🔵🟣⚪]\s*', '', str(text))
+    return re.sub(r'^[🟢🔴🔵⚪]\s*', '', str(text))
+
+# --- 新的状态颜色映射逻辑 ---
+def get_status_emoji(status):
+    if not status or pd.isna(status):
+        return "⚪"
+    s = str(status)
+    if "退" in s:
+        return "🔴"
+    # 将所有代表“已完成”的字眼归为蓝色
+    if any(kw in s for kw in ["出刊", "结束", "完成", "邮寄", "下证", "授权", "交付"]):
+        return "🔵"
+    # 默认（包括等出刊）统一用绿色
+    return "🟢"
 
 # --- 导入逻辑 ---
 FIELD_LABELS = {
@@ -158,10 +171,6 @@ init_db()
 st.set_page_config(page_title="客户订单管理系统", layout="wide")
 st.markdown("<style>#MainMenu {visibility: hidden;} header {visibility: hidden;} footer {visibility: hidden;}</style>", unsafe_allow_html=True)
 st.title("客户/订单管理系统")
-
-STATUS_EMOJI = {
-    "已出刊": "🟢", "等出刊": "🟡", "已退款": "🔴", "已付全款": "🔵", "已付定金": "🟣"
-}
 
 tab_stats, tab_customers, tab_import, tab_manage, tab_help = st.tabs(["📊 数据统计", "📋 数据管理", "导入数据", "批量删除/清空", "使用说明"])
 
@@ -267,11 +276,8 @@ with tab_customers:
             st.markdown("带 * 为必填项（姓名和期刊至少填一项）")
             col1, col2, col3 = st.columns(3)
             f_name = col1.text_input("姓名 *")
-            
-            # 项目改为固定下拉框
             project_options = ["发表", "写发", "专利", "软著", "著作", "其他"]
             f_project = col2.selectbox("项目", project_options)
-            
             f_journal = col3.text_input("期刊 *")
             
             col4, col5, col6 = st.columns(3)
@@ -285,18 +291,14 @@ with tab_customers:
             f_address = col9.text_input("邮寄地址")
             
             col10, col11, col12 = st.columns(3)
-            
-            # 成交日期使用日历选择器，默认今天
             f_deal_date_obj = col10.date_input("成交日期", value=date.today())
             
-            # 见刊时间：年和月两个下拉框，可以为空
             with col11:
                 cy = date.today().year
                 years = ["未选择"] + [f"{cy + i}年" for i in range(3)]
                 months = ["未选择"] + [f"{i}月" for i in range(1, 13)]
                 
                 yy_col, mm_col = st.columns(2)
-                # 左侧显示“见刊时间”，右侧用一个空格" "作为标签占位，实现完美对齐
                 sel_yy = yy_col.selectbox("见刊时间", years, key="pub_yy")
                 sel_mm = mm_col.selectbox(" ", months, key="pub_mm")
                 
@@ -316,7 +318,6 @@ with tab_customers:
                 if not f_name and not f_journal:
                     st.error("姓名和期刊不能同时为空！")
                 else:
-                    # 将日期对象转换为 YYYY.MM.DD 字符串
                     deal_date_str = f_deal_date_obj.strftime('%Y.%m.%d') if f_deal_date_obj else None
                     
                     conn = get_conn()
@@ -343,23 +344,39 @@ with tab_customers:
                         conn.close()
 
     conn = get_conn()
-    df_cust = pd.read_sql_query("""
-        SELECT id, name, project, journal, amount, profit, progress, phone, 
-               region, address, deal_date, publish_time, channel, referrer, remark
-        FROM customers 
-        ORDER BY deal_date ASC, id ASC
-    """, conn)
+    df_cust = pd.read_sql_query("SELECT * FROM customers", conn)
     conn.close()
 
     if df_cust.empty:
         st.info("云端暂无数据，请在上方手动添加或去导入数据。")
     else:
-        col_search, col_filter = st.columns([2, 1])
+        # 核心修复：真实日期排序
+        df_cust['date_parsed'] = pd.to_datetime(df_cust['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
+        df_cust['sort_date'] = df_cust['date_parsed'].fillna(pd.Timestamp('2099-12-31'))
+        
+        # 先做一次默认排序，确保无论用户选什么，基础数据是按时间来的
+        df_cust = df_cust.sort_values(by=['sort_date', 'id'], ascending=[True, True])
+        df_cust = df_cust.drop(columns=['date_parsed', 'sort_date', 'created_at'])
+        
+        fixed_cols = ['name', 'project', 'journal', 'amount', 'profit', 'progress', 'phone', 
+                      'region', 'address', 'deal_date', 'publish_time', 'channel', 'referrer', 'remark', 'id']
+        df_cust = df_cust[fixed_cols]
+
+        # 搜索和筛选
+        col_search, col_filter, col_sort = st.columns([2, 1, 1])
         with col_search:
             q = st.text_input("🔍 搜索（姓名 / 期刊 / 电话 / 介绍人）")
         with col_filter:
             progress_list = df_cust["progress"].dropna().unique().tolist()
-            selected_progress = st.multiselect("按进度筛选", progress_list)
+            selected_progress = st.multiselect("按进度筛选", progress_list, placeholder="请选择...")
+        with col_sort:
+            # 增加一个明确的排序选择器，替代表头排序
+            sort_choice = st.selectbox("表格排序方式", [
+                "按日期升序 (最新在底部)", 
+                "按日期降序 (最新在顶部)",
+                "按系统ID升序",
+                "按系统ID降序"
+            ])
 
         view = df_cust.copy()
         if q:
@@ -370,29 +387,43 @@ with tab_customers:
         if selected_progress:
             view = view[view["progress"].isin(selected_progress)]
 
+        # 根据用户的排序选项，再次强制重新排列
+        if sort_choice == "按日期升序 (最新在底部)":
+            view = view.sort_values(by=['deal_date', 'id'], ascending=[True, True])
+        elif sort_choice == "按日期降序 (最新在顶部)":
+            view = view.sort_values(by=['deal_date', 'id'], ascending=[False, False])
+        elif sort_choice == "按系统ID升序":
+            view = view.sort_values(by=['id'], ascending=[True])
+        elif sort_choice == "按系统ID降序":
+            view = view.sort_values(by=['id'], ascending=[False])
+
         view_display = view.copy()
+        # 使用新的状态颜色映射逻辑
         view_display["progress"] = view_display["progress"].apply(
-            lambda x: f"{STATUS_EMOJI.get(x, '⚪')} {x}" if pd.notna(x) else x
+            lambda x: f"{get_status_emoji(x)} {x}" if pd.notna(x) else x
         )
 
-        st.caption(f"当前显示 {len(view_display)} 条记录，双击表格可直接修改内容，修改后请记得保存。")
+        st.caption(f"当前显示 {len(view_display)} 条记录。*(注：点击表头的排序只是临时预览，刷新后会恢复为您选定的排序方式)*")
         
         column_config = {
-            "id": st.column_config.NumberColumn("ID", width="small"),
             "name": "姓名", "project": "项目", "journal": "期刊",
             "amount": st.column_config.NumberColumn("金额 (元)", format="%d"),
             "profit": st.column_config.NumberColumn("利润 (元)", format="%d"),
             "progress": "进度",
             "phone": "电话", "region": "地区",
-            "address": st.column_config.TextColumn("邮寄地址 (下方查看)", width="small"),
+            "address": st.column_config.TextColumn("邮寄地址", width="medium"),
             "deal_date": "成交日期", "publish_time": "见刊时间",
             "channel": "渠道", "referrer": "介绍人",
-            "remark": st.column_config.TextColumn("备注", width="small")
+            "remark": st.column_config.TextColumn("备注", width="small"),
+            "id": st.column_config.NumberColumn("系统ID", width="small")
         }
 
         edited = st.data_editor(
             view_display, width="stretch", hide_index=True,
-            num_rows="fixed", disabled=["id"], column_config=column_config, key="customer_editor"
+            num_rows="fixed", disabled=["id"], 
+            column_config=column_config, 
+            column_order=fixed_cols,
+            key="customer_editor"
         )
 
         if st.button("保存表格修改"):
@@ -422,20 +453,23 @@ with tab_customers:
             finally:
                 conn.close()
 
-        components.html(
-            """
-            <script>
-            function scrollToBottom() {
-                var main = window.parent.document.querySelector('section.main');
-                if (main) {
-                    main.scrollTo(0, main.scrollHeight);
+        # 只有在默认（最新在底部）时，才自动滚动到底部
+        if sort_choice == "按日期升序 (最新在底部)":
+            components.html(
+                """
+                <script>
+                function scrollToBottom() {
+                    var appView = window.parent.document.querySelector('[data-testid="stAppViewContainer"]');
+                    if (appView) {
+                        appView.scrollTo({ top: appView.scrollHeight, behavior: 'smooth' });
+                    }
                 }
-            }
-            setTimeout(scrollToBottom, 800);
-            </script>
-            """,
-            height=0,
-        )
+                setTimeout(scrollToBottom, 500);
+                setTimeout(scrollToBottom, 1500); 
+                </script>
+                """,
+                height=0,
+            )
 
         st.divider()
         col_op1, col_op2 = st.columns([1, 1])
@@ -458,7 +492,7 @@ with tab_customers:
             st.subheader("⚡ 快捷修改状态")
             if customer_options:
                 st.info(f"当前选中客户：{selected_cust_key}")
-                new_status = st.selectbox("将进度修改为：", ["已出刊", "等出刊", "已付全款", "已付定金", "已退款"])
+                new_status = st.selectbox("将进度修改为：", ["已出刊", "等出刊", "已付全款", "已付定金", "已退款", "已完成"])
                 if st.button("确认修改", type="primary"):
                     conn = get_conn()
                     try:
@@ -474,7 +508,7 @@ with tab_customers:
 
         st.divider()
         st.subheader("📥 导出数据")
-        st.markdown("将当前表格中**显示和筛选后的数据**（包含 ID）导出为 Excel 文件。")
+        st.markdown("将当前表格中**显示和筛选后的数据**导出为 Excel 文件。")
         
         buffer = io.BytesIO()
         export_df = view.copy()
@@ -567,10 +601,9 @@ with tab_manage:
 with tab_help:
     st.markdown("""
     ### 使用说明
-    1. **数据统计**：新增了时间区间滑动条，自由框选统计范围。排行榜自动截取 Top 10。
-    2. **自动定位最新**：数据表格默认按成交日期**升序**排列，打开页面自动滚动到底部查看最新数据。
-    3. **状态高亮**：进度列自带 Emoji 指示灯，一眼识别。
+    1. **自定义排序**：由于 Streamlit 限制无法直接隐藏表头排序图标，我们在表格上方增加了一个明确的“表格排序方式”下拉框。点击表头只会临时改变视图，刷新后会恢复你的选择。
+    2. **状态高亮重构**：已出刊/结束/完成/邮寄/下证/授权/交付等统一显示为蓝色🔵；已退款显示为红色🔴；等出刊及其他状态显示为绿色🟢。
+    3. **自动定位最新**：选择“最新在底部”时，表格会自动滚动到底部。
     4. **快捷修改**：表格下方提供快捷修改状态按钮和复制详情面板。
     5. **导出数据**：一键将当前筛选结果（含 ID）导出为 Excel。
-    6. **免查重导入**：云端为空时首次导入免查重，全速写入。
     """)
