@@ -179,33 +179,105 @@ with tab_stats:
         st.info("暂无数据可供统计。")
     else:
         df_valid = df_all[~df_all['progress'].fillna('').str.contains('退款')].copy()
-        df_valid['date_parsed'] = pd.to_datetime(df_valid['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
-        df_valid['year_month'] = df_valid['date_parsed'].apply(lambda x: f"{x.year}.{x.month}" if pd.notna(x) else None)
-        available_months = sorted(df_valid['year_month'].dropna().unique().tolist(), key=lambda x: (int(x.split('.')[0]), int(x.split('.')[1])))
+        df_valid['date_parsed'] = pd.to_datetime(
+            df_valid['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce'
+        )
+        df_valid['ym_tuple'] = df_valid['date_parsed'].apply(
+            lambda x: (x.year, x.month) if pd.notna(x) else None
+        )
+        df_valid['year_month'] = df_valid['date_parsed'].apply(
+            lambda x: f"{x.year}.{x.month:02d}" if pd.notna(x) else None
+        )
 
         st.markdown("### 🗓️ 时间范围筛选")
-        if not available_months:
+        has_valid_date = df_valid['date_parsed'].notna().any()
+
+        if not has_valid_date:
             st.warning("暂无有效的成交日期数据，以下展示全部有效数据。")
             df_filtered = df_valid
+            range_label = "全部有效数据"
         else:
-            if len(available_months) == 1:
-                st.info(f"目前数据仅包含：{available_months[0]}")
-                df_filtered = df_valid
-            else:
-                selected_months = st.select_slider(
-                    "请拖动选择要统计的月份区间",
-                    options=available_months,
-                    value=(available_months[0], available_months[-1])
+            # 生成年份与月份选项
+            data_years = sorted(df_valid['date_parsed'].dropna().dt.year.unique().astype(int).tolist())
+            all_years = sorted(set(data_years + [date.today().year]))
+            year_options = [f"{y}年" for y in all_years]
+            month_options = [f"{m}月" for m in range(1, 13)]
+
+            # 默认定位到有数据的最早/最新年月
+            latest_date = df_valid['date_parsed'].dropna().max()
+            earliest_date = df_valid['date_parsed'].dropna().min()
+
+            filter_mode = st.radio(
+                "筛选方式",
+                ["单月统计", "区间统计"],
+                horizontal=True,
+                label_visibility="collapsed"
+            )
+
+            if filter_mode == "单月统计":
+                c_year, c_month = st.columns(2)
+                default_y_str = f"{latest_date.year}年"
+                default_m_str = f"{latest_date.month}月"
+
+                sel_y = c_year.selectbox(
+                    "年份", year_options,
+                    index=year_options.index(default_y_str) if default_y_str in year_options else 0,
+                    key="single_year"
                 )
-                if isinstance(selected_months, str):
-                    selected_months = (selected_months, selected_months)
-                start_m, end_m = selected_months
-                idx_start = available_months.index(start_m)
-                idx_end = available_months.index(end_m)
-                valid_months = available_months[idx_start:idx_end+1]
-                df_filtered = df_valid[df_valid['year_month'].isin(valid_months)]
+                sel_m = c_month.selectbox(
+                    "月份", month_options,
+                    index=month_options.index(default_m_str) if default_m_str in month_options else 0,
+                    key="single_month"
+                )
+
+                start_tuple = (int(sel_y.replace("年", "")), int(sel_m.replace("月", "")))
+                end_tuple = start_tuple
+            else:
+                c1, c2, c3, c4 = st.columns(4)
+                ey_str = f"{earliest_date.year}年"
+                em_str = f"{earliest_date.month}月"
+                ly_str = f"{latest_date.year}年"
+                lm_str = f"{latest_date.month}月"
+
+                sy_sel = c1.selectbox(
+                    "起始年份", year_options,
+                    index=year_options.index(ey_str) if ey_str in year_options else 0,
+                    key="range_start_year"
+                )
+                sm_sel = c2.selectbox(
+                    "起始月份", month_options,
+                    index=month_options.index(em_str) if em_str in month_options else 0,
+                    key="range_start_month"
+                )
+                ey_sel = c3.selectbox(
+                    "结束年份", year_options,
+                    index=year_options.index(ly_str) if ly_str in year_options else len(year_options) - 1,
+                    key="range_end_year"
+                )
+                em_sel = c4.selectbox(
+                    "结束月份", month_options,
+                    index=month_options.index(lm_str) if lm_str in month_options else latest_date.month - 1,
+                    key="range_end_month"
+                )
+
+                start_tuple = (int(sy_sel.replace("年", "")), int(sm_sel.replace("月", "")))
+                end_tuple = (int(ey_sel.replace("年", "")), int(em_sel.replace("月", "")))
+
+                if start_tuple > end_tuple:
+                    st.warning("⚠️ 起始时间晚于结束时间，已自动为您对调起止时间。")
+                    start_tuple, end_tuple = end_tuple, start_tuple
+
+            df_filtered = df_valid[
+                df_valid['ym_tuple'].apply(lambda t: t is not None and start_tuple <= t <= end_tuple)
+            ]
+
+            if start_tuple == end_tuple:
+                range_label = f"{start_tuple[0]}年{start_tuple[1]}月"
+            else:
+                range_label = f"{start_tuple[0]}年{start_tuple[1]}月 ~ {end_tuple[0]}年{end_tuple[1]}月"
 
         st.divider()
+        st.caption(f"📌 当前统计范围：**{range_label}**（共 {len(df_filtered)} 条有效订单）")
 
         col1, col2, col3, col4 = st.columns(4)
         total_amount = df_filtered['amount'].sum()
@@ -374,7 +446,6 @@ with tab_customers:
         if selected_progress:
             view = view[view["progress"].isin(selected_progress)]
 
-        # 彻底解决日期排序错乱：强制转时间格式
         view['temp_date'] = pd.to_datetime(view['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce')
         
         if sort_choice == "按日期升序 (最新在底部)":
