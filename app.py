@@ -178,34 +178,36 @@ with tab_stats:
     if df_all.empty:
         st.info("暂无数据可供统计。")
     else:
-        df_valid = df_all[~df_all['progress'].fillna('').str.contains('退款')].copy()
-        df_valid['date_parsed'] = pd.to_datetime(
-            df_valid['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce'
+        # 先对全量数据统一解析日期
+        df_all['date_parsed'] = pd.to_datetime(
+            df_all['deal_date'].astype(str).str.replace('.', '-', regex=False), errors='coerce'
         )
-        df_valid['ym_tuple'] = df_valid['date_parsed'].apply(
+        df_all['ym_tuple'] = df_all['date_parsed'].apply(
             lambda x: (x.year, x.month) if pd.notna(x) else None
         )
-        df_valid['year_month'] = df_valid['date_parsed'].apply(
+        df_all['year_month'] = df_all['date_parsed'].apply(
             lambda x: f"{x.year}.{x.month:02d}" if pd.notna(x) else None
         )
 
+        # 有效数据（排除退款）
+        df_valid = df_all[~df_all['progress'].fillna('').str.contains('退款')].copy()
+
         st.markdown("### 🗓️ 时间范围筛选")
-        has_valid_date = df_valid['date_parsed'].notna().any()
+        has_valid_date = df_all['date_parsed'].notna().any()
 
         if not has_valid_date:
-            st.warning("暂无有效的成交日期数据，以下展示全部有效数据。")
+            st.warning("暂无有效的成交日期数据，以下展示全部数据。")
+            df_filtered_all = df_all
             df_filtered = df_valid
-            range_label = "全部有效数据"
+            range_label = "全部数据"
         else:
-            # 生成年份与月份选项
-            data_years = sorted(df_valid['date_parsed'].dropna().dt.year.unique().astype(int).tolist())
+            data_years = sorted(df_all['date_parsed'].dropna().dt.year.unique().astype(int).tolist())
             all_years = sorted(set(data_years + [date.today().year]))
             year_options = [f"{y}年" for y in all_years]
             month_options = [f"{m}月" for m in range(1, 13)]
 
-            # 默认定位到有数据的最早/最新年月
-            latest_date = df_valid['date_parsed'].dropna().max()
-            earliest_date = df_valid['date_parsed'].dropna().min()
+            latest_date = df_all['date_parsed'].dropna().max()
+            earliest_date = df_all['date_parsed'].dropna().min()
 
             filter_mode = st.radio(
                 "筛选方式",
@@ -267,6 +269,10 @@ with tab_stats:
                     st.warning("⚠️ 起始时间晚于结束时间，已自动为您对调起止时间。")
                     start_tuple, end_tuple = end_tuple, start_tuple
 
+            # 同时按时间过滤全量数据和有效数据
+            df_filtered_all = df_all[
+                df_all['ym_tuple'].apply(lambda t: t is not None and start_tuple <= t <= end_tuple)
+            ]
             df_filtered = df_valid[
                 df_valid['ym_tuple'].apply(lambda t: t is not None and start_tuple <= t <= end_tuple)
             ]
@@ -277,17 +283,20 @@ with tab_stats:
                 range_label = f"{start_tuple[0]}年{start_tuple[1]}月 ~ {end_tuple[0]}年{end_tuple[1]}月"
 
         st.divider()
-        st.caption(f"📌 当前统计范围：**{range_label}**（共 {len(df_filtered)} 条有效订单）")
+        st.caption(f"📌 当前统计范围：**{range_label}**（范围内总订单 {len(df_filtered_all)} 单，其中有效订单 {len(df_filtered)} 单）")
 
         col1, col2, col3, col4 = st.columns(4)
         total_amount = df_filtered['amount'].sum()
         total_profit = df_filtered['profit'].sum()
-        refund_amount = df_all[df_all['progress'].fillna('').str.contains('退款')]['amount'].sum()
+        refund_amount = df_filtered_all[
+            df_filtered_all['progress'].fillna('').str.contains('退款')
+        ]['amount'].sum()
+        total_orders = len(df_filtered_all)
 
         col1.metric("有效总成交额 (当前筛选)", f"¥ {total_amount:,.2f}")
         col2.metric("有效总利润 (当前筛选)", f"¥ {total_profit:,.2f}")
-        col3.metric("已退款总额 (全量)", f"¥ {refund_amount:,.2f}")
-        col4.metric("总客户单数 (全量)", f"{len(df_all)} 单")
+        col3.metric("已退款总额 (当前筛选)", f"¥ {refund_amount:,.2f}")
+        col4.metric("总客户单数 (当前筛选)", f"{total_orders} 单")
 
         st.divider()
 
