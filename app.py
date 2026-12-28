@@ -544,7 +544,7 @@ with tab_customers:
             st.subheader("⚡ 快捷修改状态")
             if customer_options:
                 st.info(f"当前选中客户：{selected_cust_key}")
-                new_status = st.selectbox("将进度修改为：", ["已出刊", "等出刊", "已付全款", "已付定金", "已退款", "已完成"])
+                new_status = st.selectbox("将进度修改为：", ["已完成", "等出刊", "已付全款", "已付定金", "待退款", "已退款"])
                 if st.button("确认修改", type="primary"):
                     conn = get_conn()
                     try:
